@@ -226,6 +226,11 @@ def main():
         default=0.001,
         help="Minimum AUC improvement to reset patience (default: 0.001)",
     )
+    parser.add_argument(
+        "--fixed-epochs",
+        action="store_true",
+        help="Disable early stopping; run exactly --pretrain-epochs/--finetune-epochs and report the final checkpoint. Mutually exclusive with --nested-validation.",
+    )
 
     # ---- Augmentation ----
     parser.add_argument(
@@ -336,6 +341,9 @@ def main():
             "--seed",             str(args.seed),
             "--num-workers",      str(args.num_workers),
         ]
+
+        if args.fixed_epochs:
+            cmd.append("--fixed-epochs")
 
         if args.nested_validation:
             cmd += [
