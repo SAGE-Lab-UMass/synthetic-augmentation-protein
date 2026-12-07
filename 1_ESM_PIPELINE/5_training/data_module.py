@@ -384,6 +384,7 @@ class OfflineAugDataset(Dataset):
         n_to_use: int,
         max_lengths: Optional[Dict[str, int]] = None,
         seed: int = 42,
+        balance_classes: bool = True,
     ):
         valid_df = aug_pool_df[aug_pool_df[phenotype_column].notna()].copy()
         self.pool_df = valid_df.reset_index(drop=True)
@@ -395,7 +396,12 @@ class OfflineAugDataset(Dataset):
 
         self.pool_r = self.pool_df[self.pool_df[phenotype_column] > 0.5].reset_index(drop=True)
         self.pool_s = self.pool_df[self.pool_df[phenotype_column] <= 0.5].reset_index(drop=True)
-        self.use_balanced_sampling = len(self.pool_r) > 0 and len(self.pool_s) > 0
+        # balance_classes=False draws from the pool as it stands. The label-swap
+        # experiment needs this: when only the label column changes, class-balanced
+        # sampling would also change WHICH rows are drawn, so the comparison would no
+        # longer isolate the label.
+        self.use_balanced_sampling = (balance_classes
+                                      and len(self.pool_r) > 0 and len(self.pool_s) > 0)
 
         self.active_df = self._build_active_df(epoch=0)
 
@@ -525,6 +531,7 @@ def build_train_loader(
     mutate_frac: float,
     aug_pool_df: Optional[pd.DataFrame] = None,
     seed: int = 42,
+    balance_aug_classes: bool = True,
 ) -> DataLoader:
     """
     Build a training DataLoader for a single epoch.
@@ -618,6 +625,7 @@ def build_train_loader(
             n_to_use=n_aug_cap,
             max_lengths=max_lengths,
             seed=seed,
+            balance_classes=balance_aug_classes,
         )
         aug_dataset.resample(epoch)
         dataset = ConcatDataset([base_dataset, aug_dataset])

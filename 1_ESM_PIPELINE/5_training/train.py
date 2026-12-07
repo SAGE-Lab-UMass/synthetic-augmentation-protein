@@ -79,6 +79,7 @@ Usage examples:
 import argparse
 import json
 import os
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -384,6 +385,51 @@ def main():
         default=0.001,
         help="Minimum AUC improvement to reset patience counter (default: 0.001)",
     )
+    parser.add_argument(
+        "--fixed-epochs",
+        action="store_true",
+        help=(
+            "Disable early stopping entirely: run exactly --pretrain-epochs and "
+            "--finetune-epochs, save the final-epoch checkpoint at each stage "
+            "(not the best-by-validation checkpoint), and report that final "
+            "checkpoint's test-fold AUC. Held-out-fold AUC is still logged every "
+            "epoch for diagnostic curves, but never used to select a checkpoint. "
+            "Mutually exclusive with --nested-validation: this mode makes no "
+            "data-dependent stopping decision, so there is no inner-validation "
+            "split to separate from the reported fold. --patience and "
+            "--min-improvement are ignored when this is set."
+        ),
+    )
+    parser.add_argument(
+        "--load-pretrained-checkpoint",
+        type=str,
+        default=None,
+        help=(
+            "Path to a pretrained model checkpoint (.pt) to load directly, "
+            "skipping Stage 1 (pretraining) entirely. Used by the fine-tuning "
+            "checkpoint-selection audit to guarantee both compared checkpoints "
+            "start fine-tuning from identical weights."
+        ),
+    )
+    parser.add_argument(
+        "--checkpoint-audit-fixed-epoch",
+        type=int,
+        default=None,
+        help=(
+            "Enables fine-tuning checkpoint-selection audit mode. Trains "
+            "--finetune-epochs as a fixed horizon (early stopping's break is "
+            "disabled but its bookkeeping still runs); saves two checkpoints: "
+            "the weights after exactly this many COMPLETED fine-tuning epochs "
+            "(fixed_epoch_model.pt, unconditional, independent of validation "
+            "performance), and the checkpoint faithfully-replayed early "
+            "stopping would have returned, frozen the first time patience is "
+            "exhausted (early_stop_model.pt) or, if patience is never "
+            "exhausted within the horizon, the best-by-validation checkpoint "
+            "at the end of the horizon (fallback, logged explicitly). Both "
+            "are evaluated on the outer-test fold at the end. Requires "
+            "--nested-validation and --load-pretrained-checkpoint."
+        ),
+    )
 
     # ---- Augmentation ----
     parser.add_argument(
@@ -422,6 +468,29 @@ def main():
         type=float,
         default=0.005,
         help="Mutation fraction for online mode (default: 0.005 = 0.5%%)",
+    )
+    parser.add_argument(
+        "--extra-eval-path",
+        default=None,
+        help=(
+            "Optional second held-out CSV to score with the final model, in addition "
+            "to the outer test fold. Rows with is_val == --val-fold are used. Training "
+            "never reads this file. Used to cross the training distribution with the "
+            "evaluation distribution, e.g. grading a model trained on singles plus "
+            "doubles against held-out singles and held-out doubles separately."
+        ),
+    )
+    parser.add_argument(
+        "--aug-no-class-balance",
+        action="store_true",
+        help=(
+            "Draw the per-epoch augmented subset from the pool as it stands, instead "
+            "of forcing an approximately 50/50 class split. Needed by the label-swap "
+            "experiment: when only the label column changes between arms, "
+            "class-balanced sampling would also change which rows are drawn, so the "
+            "comparison would no longer isolate the label. Default is off, which "
+            "preserves the existing balanced behaviour."
+        ),
     )
     parser.add_argument(
         "--offline-top-retention-rate",
@@ -465,6 +534,26 @@ def main():
     if args.aug_mode == "none" and args.aug_multiplier != 0.0:
         print(f"[WARNING] --aug-mode is none but --aug-multiplier={args.aug_multiplier}. "
               f"Multiplier will be ignored.")
+    if args.fixed_epochs and args.nested_validation:
+        parser.error(
+            "--fixed-epochs and --nested-validation are mutually exclusive: "
+            "fixed-epochs makes no data-dependent stopping decision, so there is "
+            "no inner-validation split to separate from the reported fold."
+        )
+    if args.fixed_epochs and (args.patience > 0):
+        print("[INFO] --fixed-epochs set; --patience/--min-improvement will be ignored.")
+    if args.checkpoint_audit_fixed_epoch is not None:
+        if args.fixed_epochs:
+            parser.error("--checkpoint-audit-fixed-epoch and --fixed-epochs are mutually exclusive.")
+        if not args.nested_validation:
+            parser.error("--checkpoint-audit-fixed-epoch requires --nested-validation.")
+        if not args.load_pretrained_checkpoint:
+            parser.error("--checkpoint-audit-fixed-epoch requires --load-pretrained-checkpoint.")
+        if args.checkpoint_audit_fixed_epoch < 1 or args.checkpoint_audit_fixed_epoch > args.finetune_epochs:
+            parser.error(
+                "--checkpoint-audit-fixed-epoch must be between 1 and --finetune-epochs "
+                "(the fixed horizon must contain the fixed target epoch)."
+            )
 
     # ---- Setup ----
     torch.manual_seed(args.seed)
@@ -603,6 +692,7 @@ def main():
         "use_pos_weight": not args.no_pos_weight,
         "patience": args.patience,
         "min_improvement": args.min_improvement,
+        "fixed_epochs": args.fixed_epochs,
         "aug_mode": args.aug_mode,
         "aug_multiplier": args.aug_multiplier,
         "aug_target": args.aug_target,
@@ -624,7 +714,13 @@ def main():
     # STAGE 1: PRETRAIN (original + augmented)
     # ==========================================================================
 
-    if args.pretrain_epochs > 0:
+    if args.load_pretrained_checkpoint:
+        print(f"\n{'=' * 60}")
+        print(f"STAGE 1: SKIPPED — loading fixed pretrained checkpoint from "
+              f"{args.load_pretrained_checkpoint}")
+        print(f"{'=' * 60}")
+        model.load_state_dict(torch.load(args.load_pretrained_checkpoint, map_location=device))
+    elif args.pretrain_epochs > 0:
         print(f"\n{'=' * 60}")
         print(f"STAGE 1: PRETRAIN  (aug_mode={args.aug_mode}, "
               f"multiplier={args.aug_multiplier}, target={args.aug_target})")
@@ -645,6 +741,7 @@ def main():
             mutate_frac=args.mutate_frac,
             aug_pool_df=aug_pool_df,
             seed=args.seed,
+            balance_aug_classes=not args.aug_no_class_balance,
         )
         pos_weight = None
         if not args.no_pos_weight:
@@ -677,6 +774,7 @@ def main():
                 mutate_frac=args.mutate_frac,
                 aug_pool_df=aug_pool_df,
                 seed=args.seed,
+                balance_aug_classes=not args.aug_no_class_balance,
             )
 
             train_loss = train_epoch(
@@ -698,7 +796,14 @@ def main():
                 "val_auc": val_metrics["auc"],
             })
 
-            if val_metrics["auc"] - best_val_auc > args.min_improvement:
+            if args.fixed_epochs:
+                # No data-dependent stopping decision: always keep the current
+                # (most recent) epoch's checkpoint. val_metrics is logged to
+                # history_pretrain above for diagnostic curves only -- it never
+                # influences which checkpoint is kept.
+                best_val_auc = val_metrics["auc"]
+                torch.save(model.state_dict(), output_path / "best_pretrain_model.pt")
+            elif val_metrics["auc"] - best_val_auc > args.min_improvement:
                 best_val_auc = val_metrics["auc"]
                 patience_counter = 0
                 torch.save(model.state_dict(), output_path / "best_pretrain_model.pt")
@@ -707,7 +812,7 @@ def main():
                 patience_counter += 1
                 print(f"  No improvement (patience: {patience_counter}/{args.patience})")
 
-            if args.patience > 0 and patience_counter >= args.patience:
+            if (not args.fixed_epochs) and args.patience > 0 and patience_counter >= args.patience:
                 print(f"\n  Early stopping at pretrain epoch {epoch + 1}")
                 break
 
@@ -760,6 +865,14 @@ def main():
         patience_counter = 0
         history_finetune = []
 
+        # Checkpoint-selection audit bookkeeping (no effect unless
+        # --checkpoint-audit-fixed-epoch is set).
+        audit_mode = args.checkpoint_audit_fixed_epoch is not None
+        audit_early_stop_triggered = False
+        audit_early_stop_epoch = None
+        audit_early_stop_val_auc = None
+        audit_fixed_epoch_saved = False
+
         for epoch in range(args.finetune_epochs):
             train_loss = train_epoch(
                 model, finetune_loader, criterion_ft, optimizer_ft, device,
@@ -780,7 +893,12 @@ def main():
                 "val_auc": val_metrics["auc"],
             })
 
-            if val_metrics["auc"] - best_val_auc > args.min_improvement:
+            if args.fixed_epochs:
+                # Same rationale as pretrain stage: always keep the current
+                # epoch's checkpoint; val_metrics is diagnostic-only here.
+                best_val_auc = val_metrics["auc"]
+                torch.save(model.state_dict(), output_path / "best_model.pt")
+            elif val_metrics["auc"] - best_val_auc > args.min_improvement:
                 best_val_auc = val_metrics["auc"]
                 patience_counter = 0
                 torch.save(model.state_dict(), output_path / "best_model.pt")
@@ -789,9 +907,69 @@ def main():
                 patience_counter += 1
                 print(f"  No improvement (patience: {patience_counter}/{args.patience})")
 
-            if args.patience > 0 and patience_counter >= args.patience:
+            # Fixed checkpoint: unconditional, independent of validation
+            # performance -- captured at exactly N COMPLETED epochs, i.e.
+            # when the 0-indexed loop variable equals N-1 (epoch=14 -> 15
+            # completed epochs). Saved regardless of best-tracking above.
+            if audit_mode and (epoch + 1) == args.checkpoint_audit_fixed_epoch:
+                torch.save(model.state_dict(), output_path / "fixed_epoch_model.pt")
+                audit_fixed_epoch_saved = True
+                print(f"  [audit] Fixed checkpoint captured at {epoch + 1} completed epochs")
+
+            # Early-stop checkpoint: the FIRST time patience is exhausted,
+            # freeze whatever is CURRENTLY on disk as best_model.pt (the
+            # best-by-validation checkpoint an ordinary early-stopping run
+            # would have returned) to a separate, never-again-overwritten
+            # file, then keep training (no break) solely to reach the fixed
+            # horizon for the fixed-checkpoint comparator above. This does
+            # not change anything about the trajectory up to this epoch.
+            if (
+                audit_mode
+                and not audit_early_stop_triggered
+                and args.patience > 0
+                and patience_counter >= args.patience
+            ):
+                best_pt = output_path / "best_model.pt"
+                if best_pt.exists():
+                    shutil.copyfile(best_pt, output_path / "early_stop_model.pt")
+                audit_early_stop_triggered = True
+                audit_early_stop_epoch = epoch + 1
+                audit_early_stop_val_auc = best_val_auc
+                print(f"  [audit] Early-stopping checkpoint frozen at {epoch + 1} completed "
+                      f"epochs (val AUC {best_val_auc:.4f}); continuing to fixed horizon")
+
+            if (
+                (not args.fixed_epochs)
+                and (not audit_mode)
+                and args.patience > 0
+                and patience_counter >= args.patience
+            ):
                 print(f"\n  Early stopping at finetune epoch {epoch + 1}")
                 break
+
+        if audit_mode and not audit_early_stop_triggered:
+            # Patience never exhausted within the prespecified horizon: the
+            # prespecified fallback is the best-by-validation checkpoint
+            # within that horizon (whatever is currently on disk).
+            best_pt = output_path / "best_model.pt"
+            if best_pt.exists():
+                shutil.copyfile(best_pt, output_path / "early_stop_model.pt")
+            audit_early_stop_val_auc = best_val_auc
+            print(f"  [audit] Patience never exhausted within {args.finetune_epochs}-epoch "
+                  f"horizon; used fallback rule (best-by-validation at horizon end, "
+                  f"val AUC {best_val_auc:.4f})")
+
+        if audit_mode:
+            with open(output_path / "checkpoint_audit_finetune_summary.json", "w") as f:
+                json.dump({
+                    "fixed_epoch_target": args.checkpoint_audit_fixed_epoch,
+                    "fixed_epoch_checkpoint_saved": audit_fixed_epoch_saved,
+                    "early_stop_triggered_within_horizon": audit_early_stop_triggered,
+                    "early_stop_epoch": audit_early_stop_epoch,
+                    "early_stop_val_auc": audit_early_stop_val_auc,
+                    "fallback_used": not audit_early_stop_triggered,
+                    "horizon_epochs": args.finetune_epochs,
+                }, f, indent=2)
 
         pd.DataFrame(history_finetune).to_csv(output_path / "finetune_history.csv", index=False)
 
@@ -825,15 +1003,95 @@ def main():
     else:
         print(f"\nFinal Val AUC (original sequences, fold {args.val_fold}): {final_test['auc']:.4f}")
 
+    if args.fixed_epochs:
+        metric_role = "fixed_epoch_final_no_early_stopping"
+    elif args.nested_validation:
+        metric_role = "untouched_outer_test"
+    else:
+        metric_role = "validation"
+
     final_results = {
         "val_auc": final_test["auc"],
         "outer_test_auc": final_test["auc"],
         "val_fold": args.val_fold,
         "nested_validation": args.nested_validation,
-        "metric_role": "untouched_outer_test" if args.nested_validation else "validation",
+        "fixed_epochs": args.fixed_epochs,
+        "metric_role": metric_role,
     }
+
+    # Optional second held-out evaluation set, scored with the same trained model.
+    # Used to cross the training distribution with the evaluation distribution: the
+    # same model is graded on held-out singles AND on held-out doubles, so a change
+    # in performance can be attributed to the match between the two rather than to
+    # anything that differs in training. Training never sees this file.
+    if args.extra_eval_path:
+        extra_df = pd.read_csv(args.extra_eval_path)
+        if "is_val" not in extra_df.columns:
+            raise ValueError("--extra-eval-path file must have an 'is_val' column")
+        extra_fold_df = extra_df[extra_df["is_val"] == args.val_fold].copy().reset_index(drop=True)
+        print(f"\nExtra evaluation set: {args.extra_eval_path}")
+        print(f"  rows in fold {args.val_fold}: {len(extra_fold_df)}")
+        if len(extra_fold_df) >= 10 and extra_fold_df[args.phenotype_col].nunique() > 1:
+            extra_loader = build_eval_loader(
+                extra_fold_df, seq_cols, args.phenotype_col, max_lengths,
+                args.batch_size, args.num_workers, "Extra held-out evaluation"
+            )
+            extra_res = evaluate_model(model, extra_loader, device)
+            final_results["extra_eval_auc"] = extra_res["auc"]
+            final_results["extra_eval_n"] = len(extra_fold_df)
+            final_results["extra_eval_path"] = str(args.extra_eval_path)
+            final_results["extra_eval_pos_rate"] = float(
+                extra_fold_df[args.phenotype_col].mean())
+            print(f"  Extra-set AUC: {extra_res['auc']:.4f}")
+        else:
+            final_results["extra_eval_auc"] = None
+            final_results["extra_eval_n"] = len(extra_fold_df)
+            print("  skipped: too few rows or single class")
     with open(output_path / "final_results.json", "w") as f:
         json.dump(final_results, f, indent=2)
+
+    if args.checkpoint_audit_fixed_epoch is not None:
+        # Score both audit checkpoints on the SAME untouched outer-test fold.
+        # test_loader here is the outer-test loader built above (nested_validation
+        # is required for this mode, so this is always the true held-out fold).
+        audit_results = {
+            "fixed_epoch_target": args.checkpoint_audit_fixed_epoch,
+            "horizon_epochs": args.finetune_epochs,
+        }
+        fixed_pt = output_path / "fixed_epoch_model.pt"
+        if fixed_pt.exists():
+            model.load_state_dict(torch.load(fixed_pt, map_location=device))
+            fixed_test = evaluate_model(model, test_loader, device)
+            audit_results["fixed_epoch_test_auc"] = fixed_test["auc"]
+            print(f"\n[audit] Fixed checkpoint ({args.checkpoint_audit_fixed_epoch} epochs) "
+                  f"outer-test AUC: {fixed_test['auc']:.4f}")
+        else:
+            audit_results["fixed_epoch_test_auc"] = None
+            print("\n[audit] WARNING: fixed_epoch_model.pt was not saved — horizon shorter "
+                  "than target epoch?")
+
+        early_stop_pt = output_path / "early_stop_model.pt"
+        if early_stop_pt.exists():
+            model.load_state_dict(torch.load(early_stop_pt, map_location=device))
+            early_stop_test = evaluate_model(model, test_loader, device)
+            audit_results["early_stop_test_auc"] = early_stop_test["auc"]
+            print(f"[audit] Early-stop-selected checkpoint outer-test AUC: "
+                  f"{early_stop_test['auc']:.4f}")
+        else:
+            audit_results["early_stop_test_auc"] = None
+            print("[audit] WARNING: early_stop_model.pt was not saved.")
+
+        # Merge in the bookkeeping already written by the finetune loop
+        # (early_stop_epoch, early_stop_val_auc, whether the fallback rule fired).
+        summary_path = output_path / "checkpoint_audit_finetune_summary.json"
+        if summary_path.exists():
+            with open(summary_path) as f:
+                audit_results.update(json.load(f))
+        with open(output_path / "checkpoint_audit_results.json", "w") as f:
+            json.dump(audit_results, f, indent=2)
+        print(f"\n[audit] X (checkpoint-selection effect) = early_stop_test_auc - "
+              f"fixed_epoch_test_auc; Y (validation-test gap) = early_stop_val_auc - "
+              f"early_stop_test_auc. See checkpoint_audit_results.json.")
 
     print(f"\nAll outputs saved to: {output_path}")
     print(f"  config.json, final_results.json")
